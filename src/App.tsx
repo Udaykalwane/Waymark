@@ -1,0 +1,841 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { DashboardView } from './components/DashboardView';
+import { BookmarksLibraryView } from './components/BookmarksLibraryView';
+import { SettingsView } from './components/SettingsView';
+import { ToastHost } from './components/ToastHost';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { useBookmarkCapture } from './hooks/useBookmarkCapture';
+import { useReaderArticleText } from './hooks/useReaderArticleText';
+import { useThemeTransition } from './hooks/useThemeTransition';
+import { useWorkspacePersistence } from './hooks/useWorkspacePersistence';
+import { useGlobalKeyboardShortcuts } from './hooks/useGlobalKeyboardShortcuts';
+import { useBookmarkImport } from './hooks/useBookmarkImport';
+import { useWorkspaceSession } from './hooks/useWorkspaceSession';
+import { AppOverlayLayer } from './components/AppOverlayLayer';
+import { useLibraryMaintenance } from './hooks/useLibraryMaintenance';
+import { useLibrarySearch } from './hooks/useLibrarySearch';
+import { useTopicsRouteActions } from './hooks/useTopicsRouteActions';
+import { useLibraryRouteActions } from './hooks/useLibraryRouteActions';
+import { useLibraryIntelligence } from './hooks/useLibraryIntelligence';
+import { useBookmarkCollectionActions, type ConfirmationState } from './hooks/useBookmarkCollectionActions';
+import { useLibraryOverview } from './hooks/useLibraryOverview';
+import { useBookmarkItemActions } from './hooks/useBookmarkItemActions';
+import { useWorkspaceNavigation } from './hooks/useWorkspaceNavigation';
+import { useToastNotifications } from './hooks/useToastNotifications';
+import { useWorkspaceSettingsActions } from './hooks/useWorkspaceSettingsActions';
+import { useLibraryFilterState } from './hooks/useLibraryFilterState';
+import { useLibraryViewModel } from './hooks/useLibraryViewModel';
+import { getUnenrichedBookmarks } from './utils/bookmarkEnrichment';
+import { TopicsView } from './components/TopicsView';
+import { WorkspaceAuthScreen } from './components/WorkspaceAuthScreen';
+import { WorkspaceChrome } from './components/WorkspaceChrome';
+import {
+  type Bookmark,
+  type SearchHistoryItem,
+  type SmartTopicGroup,
+  type UserPreferences,
+  type WorkspaceUser,
+} from './types/bookmark';
+import type { ServerHealthResponse } from './utils/api';
+import {
+  loadActiveUser,
+  loadBookmarks,
+  loadKnownWorkspaces,
+  loadPreferences,
+  loadSearchHistory,
+  loadSmartGroups,
+} from './utils/storage';
+
+const PAGE_SIZE = 12;
+
+export default function App() {
+  const [user, setUser] = useState<WorkspaceUser | null>(() => loadActiveUser());
+  const [knownWorkspaces, setKnownWorkspaces] = useState<WorkspaceUser[]>(() =>
+    loadKnownWorkspaces()
+  );
+
+  const activeWorkspaceId = user?.id || 'local-default';
+
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>(() =>
+    user ? loadBookmarks(user.id) : []
+  );
+  const [preferences, setPreferences] = useState<UserPreferences>(() =>
+    user
+      ? loadPreferences(user.id)
+      : {
+          theme: 'dark',
+          autoAnalyze: true,
+          enableSemanticSearch: true,
+          defaultViewMode: 'grid',
+          defaultSort: 'newest',
+        }
+  );
+  const [searchHistory, setSearchHistory] = useState<SearchHistoryItem[]>(() =>
+    user ? loadSearchHistory(user.id) : []
+  );
+  const [smartGroups, setSmartGroups] = useState<SmartTopicGroup[]>(() =>
+    user ? loadSmartGroups(user.id) : []
+  );
+  const [serverHealth, setServerHealth] = useState<ServerHealthResponse | null>(null);
+
+  const {
+    viewMode,
+    setViewMode,
+    sortBy,
+    setSortBy,
+    filterTopic,
+    setFilterTopic,
+    filterType,
+    setFilterType,
+    filterDomain,
+    setFilterDomain,
+    filterReadStatus,
+    setFilterReadStatus,
+    filterDateRange,
+    setFilterDateRange,
+    activeSmartGroupId,
+    setActiveSmartGroupId,
+    visibleLimit,
+    setVisibleLimit,
+    hasActiveFilters,
+    resetFilters,
+  } = useLibraryFilterState({
+    defaultViewMode: preferences.defaultViewMode,
+    defaultSort: preferences.defaultSort,
+    pageSize: PAGE_SIZE,
+  });
+
+  // Search flow
+  const [searchInput, setSearchInput] = useState('');
+
+  // Smart grouping
+  const [dismissedResurfaceIds, setDismissedResurfaceIds] = useState<string[]>([]);
+
+  // Selection / bulk actions
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkTagInput, setBulkTagInput] = useState('');
+
+  // Reader drawer, edit modal & async item actions
+  const [editingBookmarkId, setEditingBookmarkId] = useState<string | null>(null);
+  const [readerBookmarkId, setReaderBookmarkId] = useState<string | null>(null);
+  const [confirmState, setConfirmState] = useState<ConfirmationState | null>(null);
+  const isOnline = useOnlineStatus();
+
+  const mainScrollRef = useRef<HTMLDivElement>(null);
+  const handledSaveParamRef = useRef(false);
+  const bookmarksRef = useRef<Bookmark[]>(bookmarks);
+  const activeUserIdRef = useRef<string | null>(user?.id ?? null);
+
+  const {
+    activeNav,
+    setActiveNav,
+    mobileMenuOpen,
+    setMobileMenuOpen,
+    commandPaletteOpen,
+    setCommandPaletteOpen,
+    navigateTo,
+  } = useWorkspaceNavigation({
+    mainScrollRef,
+    setSelectedIds,
+    setVisibleLimit,
+    pageSize: PAGE_SIZE,
+  });
+
+  useWorkspacePersistence({
+    activeUserIdRef,
+    bookmarks,
+    bookmarksRef,
+    isOnline,
+    preferences,
+    searchHistory,
+    setServerHealth,
+    smartGroups,
+    user,
+  });
+
+
+  const { toasts, addToast, dismissToast } = useToastNotifications();
+
+  const { fetchingReaderTextId, handleFetchArticleText } = useReaderArticleText({
+    activeUserIdRef,
+    addToast,
+    isOnline,
+    setBookmarks,
+  });
+
+  const {
+    clusterError,
+    handleGenerateSmartGroups,
+    isClustering,
+    openSynthesisBrief,
+    resetIntelligence,
+    cancelSynthesis,
+    clearClusterError,
+    synthesisState,
+  } = useLibraryIntelligence({ bookmarks, isOnline, addToast, setSmartGroups });
+
+  useGlobalKeyboardShortcuts({
+    isAuthenticated: Boolean(user),
+    hasConfirmation: Boolean(confirmState),
+    mobileMenuOpen,
+    commandPaletteOpen,
+    synthesisOpen: synthesisState.open,
+    hasEditingBookmark: Boolean(editingBookmarkId),
+    hasReaderBookmark: Boolean(readerBookmarkId),
+    setCommandPaletteOpen,
+    setMobileMenuOpen,
+  });
+
+  const { handleToggleThemeWithWipe } = useThemeTransition({
+    theme: preferences.theme,
+    setPreferences,
+  });
+
+
+  const {
+    bookmarksById,
+    existingNormalizedUrls,
+    activeSmartGroup,
+    pendingOfflineBookmarks,
+    topicSummaries,
+    allTopics,
+    allDomains,
+    stats,
+    resurfacedPicks,
+    recentlyViewed,
+    recentlySaved,
+  } = useLibraryOverview({
+    bookmarks,
+    smartGroups,
+    activeSmartGroupId,
+    dismissedResurfaceIds,
+  });
+
+  const {
+    batchProgress,
+    dismissDuplicate,
+    duplicateMatch,
+    handleSaveBatchUrls,
+    handleSaveUrl,
+    isSyncingOffline,
+    justSavedId,
+    resetCaptureState,
+    saveStage,
+    saveStageMessage,
+    syncPendingOfflineBookmarks,
+  } = useBookmarkCapture({
+    activeUserIdRef,
+    activeWorkspaceId,
+    addToast,
+    bookmarksRef,
+    isOnline,
+    pendingOfflineCount: pendingOfflineBookmarks.length,
+    preferences,
+    serverHealth,
+    setBookmarks,
+    setServerHealth,
+    user,
+  });
+
+
+  const unenrichedBookmarks = useMemo(
+    () => getUnenrichedBookmarks(bookmarks, preferences.enableSemanticSearch),
+    [bookmarks, preferences.enableSemanticSearch]
+  );
+  const {
+    backfillState,
+    handleReanalyzeBookmark,
+    handleStartBackfill,
+    handleStartHealthCheck,
+    handleStopBackfill,
+    handleStopHealthCheck,
+    linkHealthProgress,
+    reanalyzingIds,
+    resetMaintenanceState,
+  } = useLibraryMaintenance({
+    activeUserIdRef,
+    addToast,
+    bookmarksRef,
+    isOnline,
+    preferences,
+    setBookmarks,
+    unenrichedBookmarks,
+  });
+  const {
+    activeIntent,
+    cancelSearch,
+    clearSearch,
+    isSearching,
+    libraryAnswer,
+    runSearch,
+  } = useLibrarySearch({
+    allTopics,
+    bookmarks,
+    isOnline,
+    semanticSearchEnabled: preferences.enableSemanticSearch,
+    aiConfigured: Boolean(serverHealth?.aiConfigured),
+    setSearchHistory,
+    setSearchInput,
+    setSortBy,
+    setVisibleLimit,
+  });
+
+  const {
+    displayedResults,
+    editingBookmark,
+    readerBookmark,
+  } = useLibraryViewModel({
+    bookmarks,
+    activeNav,
+    activeSmartGroup,
+    activeSmartGroupId,
+    filterTopic,
+    filterType,
+    filterDomain,
+    filterReadStatus,
+    filterDateRange,
+    activeIntent,
+    searchInput,
+    sortBy,
+    editingBookmarkId,
+    readerBookmarkId,
+    setSelectedIds,
+  });
+
+  // Bookmarklet / ?save=<url> quick-capture param
+  useEffect(() => {
+    if (!user || handledSaveParamRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const saveTarget = params.get('save');
+    if (!saveTarget) return;
+
+    handledSaveParamRef.current = true;
+    params.delete('save');
+    const qs = params.toString();
+    const cleanUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+    window.history.replaceState({}, '', cleanUrl);
+
+    setActiveNav('dashboard');
+    clearSearch();
+    void handleSaveUrl(saveTarget);
+  }, [user, clearSearch, handleSaveUrl]);
+
+  const {
+    toggleFavorite,
+    toggleRead,
+    markViewed,
+    openReaderForBookmark,
+    handleUpdateHighlights,
+    updateBookmark,
+    requestDeleteBookmark,
+    copyText,
+    copyUrl,
+  } = useBookmarkItemActions({
+    bookmarksRef,
+    setBookmarks,
+    setSelectedIds,
+    editingBookmarkId,
+    readerBookmarkId,
+    setEditingBookmarkId,
+    setReaderBookmarkId,
+    setConfirmState,
+    addToast,
+  });
+
+  const {
+    toggleSelect,
+    bulkMarkRead,
+    bulkAddTag,
+    requestBulkDelete,
+    handleRenameTag,
+    handleDeleteTag,
+    handleMergeTag,
+  } = useBookmarkCollectionActions({
+    bookmarksRef,
+    setBookmarks,
+    selectedIds,
+    setSelectedIds,
+    bulkTagInput,
+    setBulkTagInput,
+    filterTopic,
+    setFilterTopic,
+    setConfirmState,
+    addToast,
+  });
+
+  const {
+    onSelectTopic,
+    onSelectSmartGroup,
+    onSynthesizeGroup,
+    onClearSmartGroups,
+  } = useTopicsRouteActions({
+    bookmarksById,
+    navigateTo,
+    setFilterTopic,
+    setActiveSmartGroupId,
+    resetFilters,
+    openSynthesisBrief,
+    setSmartGroups,
+    clearClusterError,
+    addToast,
+  });
+
+  const {
+    onShowMore,
+    onDismissResurface,
+    onDashboardTagClick,
+    onClearHistory,
+    onExitSmartGroup,
+    onClearSelection,
+    onSynthesizeSelected,
+    onViewModeChange,
+    onEmptyAction,
+  } = useLibraryRouteActions({
+    activeIntent,
+    addToast,
+    bookmarksById,
+    hasActiveFilters,
+    navigateTo,
+    openSynthesisBrief,
+    pageSize: PAGE_SIZE,
+    resetFilters,
+    clearSearch,
+    searchInput,
+    selectedIds,
+    setActiveSmartGroupId,
+    setDismissedResurfaceIds,
+    setFilterTopic,
+    setPreferences,
+    setSearchHistory,
+    setSelectedIds,
+    setViewMode,
+    setVisibleLimit,
+  });
+
+  const { handleImportFile } = useBookmarkImport({
+    addToast,
+    bookmarksRef,
+    setBookmarks,
+  });
+
+  const { handleSignIn, handleSignOut } = useWorkspaceSession({
+    bookmarksRef,
+    addToast,
+    clearSearch,
+    resetIntelligence,
+    resetMaintenanceState,
+    resetCaptureState,
+    setKnownWorkspaces,
+    setUser,
+    setBookmarks,
+    setPreferences,
+    setViewMode,
+    setSortBy,
+    setSearchHistory,
+    setSmartGroups,
+    setActiveSmartGroupId,
+    setActiveNav,
+    setSelectedIds,
+    setSearchInput,
+    setReaderBookmarkId,
+    setEditingBookmarkId,
+    setCommandPaletteOpen,
+    setConfirmState,
+    setMobileMenuOpen,
+    setDismissedResurfaceIds,
+  });
+
+  const {
+    handleUpdateUserName,
+    handleClearSampleBookmarks,
+    requestDeleteAll,
+  } = useWorkspaceSettingsActions({
+    activeWorkspaceId,
+    addToast,
+    bookmarks,
+    bookmarksRef,
+    cancelSearch,
+    resetCaptureState,
+    resetMaintenanceState,
+    setActiveSmartGroupId,
+    setBookmarks,
+    setConfirmState,
+    setDismissedResurfaceIds,
+    setKnownWorkspaces,
+    setSearchHistory,
+    setSelectedIds,
+    setSmartGroups,
+    setUser,
+    user,
+  });
+
+  if (!user) {
+    return (
+      <>
+        <WorkspaceAuthScreen
+          knownWorkspaces={knownWorkspaces}
+          onSignIn={handleSignIn}
+        />
+        <ToastHost
+          toasts={toasts}
+          onDismiss={dismissToast}
+        />
+      </>
+    );
+  }
+
+  const showLibraryFilters =
+    activeNav === 'all' || activeNav === 'favorites' || activeNav === 'reading-list';
+
+  return (
+    <>
+      <WorkspaceChrome
+        activeNav={activeNav}
+        stats={stats}
+        userName={user.name}
+        isOnline={isOnline}
+        aiConfigured={Boolean(serverHealth?.aiConfigured)}
+        mobileMenuOpen={mobileMenuOpen}
+        theme={preferences.theme}
+        pendingOfflineCount={pendingOfflineBookmarks.length}
+        isSyncingOffline={isSyncingOffline}
+        mainScrollRef={mainScrollRef}
+        onNavigate={navigateTo}
+        onCloseMobileMenu={() => setMobileMenuOpen(false)}
+        onOpenMobileMenu={() => setMobileMenuOpen(true)}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        onToggleTheme={handleToggleThemeWithWipe}
+        onAddLink={() => {
+          if (activeNav !== 'dashboard' && activeNav !== 'all') {
+            navigateTo('dashboard');
+          }
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              const input =
+                document.getElementById('save-url-input') ||
+                document.getElementById('batch-url-input');
+              if (input) {
+                input.focus();
+                input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              } else {
+                const fallback = document.getElementById('image-scan-input')?.parentElement;
+                fallback?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              }
+            });
+          });
+        }}
+      >
+            {/* DASHBOARD */}
+            {activeNav === 'dashboard' && (
+              <DashboardView
+                userName={user.name}
+                saveLinkBarProps={{
+                  stage: saveStage,
+                  stageMessage: saveStageMessage,
+                  duplicateMatch,
+                  availableTags: allTopics,
+                  existingNormalizedUrls,
+                  batchProgress,
+                  isOnline,
+                  onDismissDuplicate: dismissDuplicate,
+                  onViewDuplicate: (bookmark) => {
+                    dismissDuplicate();
+                    openReaderForBookmark(bookmark);
+                  },
+                  onSaveUrl: handleSaveUrl,
+                  onSaveBatchUrls: handleSaveBatchUrls,
+                }}
+                searchBarProps={{
+                  query: searchInput,
+                  onQueryChange: (value) => {
+                    setSearchInput(value);
+                    if (!value.trim()) {
+                      clearSearch();
+                    }
+                  },
+                  onSubmitSearch: runSearch,
+                  onClearSearch: clearSearch,
+                  isSearching,
+                  activeIntent,
+                  resultCount: displayedResults.length,
+                  searchHistory,
+                  onClearHistory,
+                }}
+                data={{
+                  stats,
+                  activeIntent,
+                  searchInput,
+                  libraryAnswer,
+                  bookmarksById,
+                  displayedResults,
+                  visibleLimit,
+                  selectedIds,
+                  justSavedId,
+                  reanalyzingIds,
+                  resurfacedPicks,
+                  bookmarks,
+                  recentlySaved,
+                  topicSummaries,
+                  recentlyViewed,
+                }}
+                actions={{
+                  onNavigate: navigateTo,
+                  onClearSearch: clearSearch,
+                  onShowMore,
+                  onDismissResurface,
+                  onDashboardTagClick,
+                  onOpenReader: openReaderForBookmark,
+                  cardActions: {
+                    onToggleSelect: toggleSelect,
+                    onToggleFavorite: toggleFavorite,
+                    onToggleRead: toggleRead,
+                    onEdit: (bookmark) => setEditingBookmarkId(bookmark.id),
+                    onOpenReader: openReaderForBookmark,
+                    onDelete: requestDeleteBookmark,
+                    onReanalyze: handleReanalyzeBookmark,
+                    onOpenExternal: markViewed,
+                    onCopyUrl: copyUrl,
+                  },
+                }}
+              />
+            )}
+            {/* ALL BOOKMARKS / FAVORITES / READING LIST */}
+            {showLibraryFilters && (
+            <BookmarksLibraryView
+              activeNav={activeNav}
+              saveLinkBarProps={{
+                stage: saveStage,
+                stageMessage: saveStageMessage,
+                duplicateMatch,
+                availableTags: allTopics,
+                existingNormalizedUrls,
+                batchProgress,
+                isOnline,
+                onDismissDuplicate: dismissDuplicate,
+                onViewDuplicate: (bm) => {
+                  dismissDuplicate();
+                  openReaderForBookmark(bm);
+                },
+                onSaveUrl: handleSaveUrl,
+                onSaveBatchUrls: handleSaveBatchUrls,
+              }}
+              searchBarProps={{
+                inputId: 'library-search-input',
+                query: searchInput,
+                onQueryChange: (val) => {
+                  setSearchInput(val);
+                  if (!val.trim()) {
+                    clearSearch();
+                  }
+                },
+                onSubmitSearch: runSearch,
+                onClearSearch: clearSearch,
+                isSearching,
+                activeIntent,
+                resultCount: displayedResults.length,
+                showSuggestions: false,
+                searchHistory,
+                onClearHistory,
+              }}
+              data={{
+                allTopics,
+                allDomains,
+                activeIntent,
+                libraryAnswer,
+                bookmarksById,
+                activeSmartGroup,
+                filterTopic,
+                filterType,
+                filterDomain,
+                filterDateRange,
+                filterReadStatus,
+                hasActiveFilters,
+                sortBy,
+                viewMode,
+                selectedIds,
+                bulkTagInput,
+                displayedResults,
+                visibleLimit,
+                searchInput,
+                justSavedId,
+                reanalyzingIds,
+                aiConfigured: Boolean(serverHealth?.aiConfigured),
+              }}
+              actions={{
+                onExitSmartGroup,
+                onFilterTopicChange: setFilterTopic,
+                onFilterTypeChange: setFilterType,
+                onFilterDomainChange: setFilterDomain,
+                onFilterDateRangeChange: setFilterDateRange,
+                onFilterReadStatusChange: setFilterReadStatus,
+                onResetFilters: resetFilters,
+                onSortChange: setSortBy,
+                onViewModeChange,
+                onSelectVisible: setSelectedIds,
+                onClearSelection,
+                onSynthesizeSelected,
+                onBulkMarkRead: bulkMarkRead,
+                onBulkAddTag: bulkAddTag,
+                onBulkTagInputChange: setBulkTagInput,
+                onRequestBulkDelete: requestBulkDelete,
+                onEmptyAction,
+                onShowMore,
+                cardActions: {
+                  onToggleSelect: toggleSelect,
+                  onToggleFavorite: toggleFavorite,
+                  onToggleRead: toggleRead,
+                  onEdit: (bookmark) => setEditingBookmarkId(bookmark.id),
+                  onOpenReader: openReaderForBookmark,
+                  onDelete: requestDeleteBookmark,
+                  onReanalyze: handleReanalyzeBookmark,
+                  onOpenExternal: markViewed,
+                  onCopyUrl: copyUrl,
+                  onTagClick: setFilterTopic,
+                },
+                onOpenReader: openReaderForBookmark,
+              }}
+            />
+            )}
+            
+            {/* TOPICS VIEW */}
+            {activeNav === 'topics' && (
+              <TopicsView
+                bookmarks={bookmarks}
+                smartGroups={smartGroups}
+                isClustering={isClustering}
+                clusterError={clusterError}
+                aiConfigured={Boolean(serverHealth?.aiConfigured)}
+                unenrichedCount={unenrichedBookmarks.length}
+                backfillState={backfillState}
+                linkHealthProgress={linkHealthProgress}
+                onSelectTopic={onSelectTopic}
+                onRenameTag={handleRenameTag}
+                onDeleteTag={handleDeleteTag}
+                onMergeTag={handleMergeTag}
+                onGenerateSmartGroups={handleGenerateSmartGroups}
+                onSelectSmartGroup={onSelectSmartGroup}
+                onSynthesizeGroup={onSynthesizeGroup}
+                onClearSmartGroups={onClearSmartGroups}
+                onStartBackfill={handleStartBackfill}
+                onStopBackfill={handleStopBackfill}
+                onStartHealthCheck={handleStartHealthCheck}
+                onStopHealthCheck={handleStopHealthCheck}
+                onOpenReader={openReaderForBookmark}
+                onDeleteBookmark={requestDeleteBookmark}
+              />
+            )}
+
+            {/* SETTINGS VIEW */}
+            {activeNav === 'settings' && (
+              <SettingsView
+                user={user}
+                preferences={preferences}
+                bookmarks={bookmarks}
+                serverHealth={serverHealth}
+                isOnline={isOnline}
+                pendingSyncCount={pendingOfflineBookmarks.length}
+                isSyncingOffline={isSyncingOffline}
+                onSyncPendingOffline={() => void syncPendingOfflineBookmarks()}
+                onUpdatePreferences={(patch) =>
+                  setPreferences((prev) => ({ ...prev, ...patch }))
+                }
+                onToggleThemeWithWipe={handleToggleThemeWithWipe}
+                onImportFileContent={handleImportFile}
+                onImportError={(msg) => addToast('error', 'Import failed', msg)}
+                onCopyText={copyText}
+                onUpdateUserName={handleUpdateUserName}
+                onSignOut={handleSignOut}
+                onClearSampleBookmarks={handleClearSampleBookmarks}
+                onRequestDeleteAll={requestDeleteAll}
+              />
+            )}
+
+      </WorkspaceChrome>
+
+      <AppOverlayLayer
+        commandPalette={{
+          open: commandPaletteOpen,
+          bookmarks,
+          theme: preferences.theme,
+          onClose: () => setCommandPaletteOpen(false),
+          onSaveUrl: (url) => {
+            if (activeNav !== 'dashboard' && activeNav !== 'all') {
+              navigateTo('dashboard');
+            }
+            clearSearch();
+            void handleSaveUrl(url);
+          },
+          onAskSearch: (query) => {
+            setSearchInput(query);
+            if (activeNav !== 'dashboard' && activeNav !== 'all') {
+              navigateTo('dashboard');
+            }
+            void runSearch(query);
+          },
+          onOpenBookmark: openReaderForBookmark,
+          onNavigate: navigateTo,
+          onToggleTheme: () =>
+            setPreferences((prev) => ({
+              ...prev,
+              theme: prev.theme === 'dark' ? 'light' : 'dark',
+            })),
+        }}
+        readerDrawer={{
+          bookmark: readerBookmark,
+          isFetchingText: Boolean(readerBookmark && fetchingReaderTextId === readerBookmark.id),
+          onClose: () => setReaderBookmarkId(null),
+          onToggleRead: toggleRead,
+          onToggleFavorite: toggleFavorite,
+          onEditDetails: (bookmark) => {
+            setReaderBookmarkId(null);
+            setEditingBookmarkId(bookmark.id);
+          },
+          onFetchArticleText: handleFetchArticleText,
+          onUpdateHighlights: handleUpdateHighlights,
+          onOpenExternal: markViewed,
+          onCopyText: copyText,
+          onNotify: addToast,
+        }}
+        synthesisBrief={{
+          open: synthesisState.open,
+          sourceLabel: synthesisState.sourceLabel,
+          bookmarks: synthesisState.bookmarks,
+          status: synthesisState.status,
+          brief: synthesisState.brief,
+          errorMessage: synthesisState.errorMessage,
+          onClose: cancelSynthesis,
+          onRegenerate: (focus) =>
+            void openSynthesisBrief(synthesisState.bookmarks, synthesisState.sourceLabel, focus),
+          onOpenReader: (bookmark) => {
+            cancelSynthesis();
+            openReaderForBookmark(bookmark);
+          },
+          onCopyMarkdown: (markdown) => void copyText(markdown, 'Brief markdown copied'),
+        }}
+        bookmarkModal={{
+          bookmark: editingBookmark,
+          isReanalyzing: Boolean(editingBookmark && reanalyzingIds.includes(editingBookmark.id)),
+          onClose: () => setEditingBookmarkId(null),
+          onSave: updateBookmark,
+          onRequestDelete: requestDeleteBookmark,
+          onReanalyze: handleReanalyzeBookmark,
+          onToggleFavorite: toggleFavorite,
+          onOpenExternal: markViewed,
+          onOpenReader: (bookmark) => {
+            setEditingBookmarkId(null);
+            openReaderForBookmark(bookmark);
+          },
+        }}
+        confirmation={confirmState}
+        onConfirm={() => confirmState?.onConfirm()}
+        onCancelConfirmation={() => setConfirmState(null)}
+        toasts={toasts}
+        onDismissToast={dismissToast}
+      />    </>
+  );
+}
