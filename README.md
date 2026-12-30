@@ -1,6 +1,6 @@
 # Waymark — Context-Aware Bookmark & Link Organizer
 
-[**Live Demo**](https://waymark-397976268470.asia-southeast1.run.app) · [Source code](https://github.com/surajkalwane/Waymark)
+[**Live Demo**](https://waymark-397976268470.asia-southeast1.run.app) · [Source code](https://github.com/Udaykalwane/Waymark)
 
 Waymark is a full-stack bookmark and link organizer that fetches webpage metadata, summarizes content, assigns topic tags, detects content types, and lets you rediscover saved links through natural-language and semantic search—without relying on manual folders.
 
